@@ -41,8 +41,9 @@ COPY rootfs/ /
 COPY managed/rootfs/ /
 RUN set -eux; \
     rm -f /usr/local/etc/php-fpm.d/www.conf /usr/local/etc/php-fpm.d/www.conf.default /usr/local/etc/php-fpm.d/docker.conf /usr/local/etc/php-fpm.d/zz-docker.conf /etc/nginx/sites-enabled/default; \
-    chmod 755 /usr/local/bin/voroa-entrypoint /usr/local/bin/voroa-cron /usr/local/bin/voroa-managed-entrypoint /usr/local/bin/voroa-db-dump /usr/local/bin/voroa-fm /usr/local/bin/voroa-wp; \
+    chmod 755 /usr/local/bin/voroa-entrypoint /usr/local/bin/voroa-cron /usr/local/bin/voroa-managed-entrypoint /usr/local/bin/voroa-db-dump /usr/local/bin/voroa-fm /usr/local/bin/voroa-wp /usr/local/bin/voroa-root; \
     chown root:root /var/www/html/wp-config.php; chmod 644 /var/www/html/wp-config.php; \
+    mkdir -p /usr/share/voroa-root; ls -A /var/www/html > /usr/share/voroa-root/core.txt; cp /var/www/html/wp-config.php /usr/share/voroa-root/; \
     mkdir -p /var/cache/nginx/wp; chown -R www-data:www-data /var/cache/nginx
 
 # Database browser (Voroa plan 2026-11-16, replaces Adminer): phpMyAdmin, pinned by version AND checksum, outside the

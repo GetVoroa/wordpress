@@ -27,6 +27,9 @@ if [ ! -s "$SALTS" ]; then
   chown www-data:www-data "$SALTS"; chmod 600 "$SALTS"
 fi
 
+# --- the customer's own files in the WordPress folder (Managed WordPress) --------------------------
+if [ -x /usr/local/bin/voroa-root ]; then /usr/local/bin/voroa-root --boot >/dev/null || echo "[voroa-wp] own files not placed" >&2; fi
+
 # --- per-site PHP settings (the Voroa panel's PHP settings tab sets these env vars) -----------------
 # Each value is checked here against a fixed range; anything else is dropped, so a bad value can never reach PHP.
 # zzz-voroa-site.ini sorts after zz-voroa.ini, so a set value wins over the image default.

@@ -1,0 +1,70 @@
+#!/bin/bash
+# voroa-root - puts the customer's own files into the WordPress folder (r8). They live in /data/voroa/root on the
+# site's disk (so backups, restores and updates keep them), under a folder only root can change; the WordPress folder itself belongs to the image and to
+# root, so a hacked plugin still cannot rewrite WordPress. Runs as root: at every start (--boot) and after a File
+# Manager change. It takes no input, and it reads the customer's files only AS www-data (a link to a root-only file
+# gives nothing). A file is copied (WordPress needs wp-config.php to sit in its folder); a folder is linked.
+# Prints one JSON line. A wp-config.php that does not load the site is not used, and the one before it is put back.
+set -uo pipefail
+WP=/var/www/html
+STORE=/data/voroa/root
+ORIG=/usr/share/voroa-root
+LIST=/run/voroa-root.applied
+BOOT="${1:-}"
+# A copied file uses the machine's disk, not the site's plan: both limits protect the other sites on the machine.
+MAX_FILE=20971520; MAX_TOTAL=104857600; total=0; big=""
+# take <source> <target> - copy one customer file: read as www-data, never more than the limit, never forever.
+take() {
+  as_www timeout 20 head -c $((MAX_FILE + 1)) -- "$1" > "$2" || return 1
+  local n; n=$(stat -c %s "$2")
+  if [ "$n" -gt "$MAX_FILE" ] || [ $((total + n)) -gt "$MAX_TOTAL" ]; then : > "$2"; big=1; return 1; fi
+  total=$((total + n)); chmod 644 "$2"
+}
+as_www() { setpriv --reuid=www-data --regid=www-data --clear-groups "$@"; }
+exec 9>/run/voroa-root.lock; flock -w 30 9 || { echo '{"ok":false,"code":"no_answer","error":"Another change is still running. Try again."}'; exit 0; }
+if [ "$BOOT" = --boot ]; then mkdir -p "$STORE"; [ -L "$STORE" ] || chown -h www-data:www-data "$STORE"; fi
+[ -d "$STORE" ] && [ ! -L "$STORE" ] || { echo '{"ok":false,"code":"not_ready","error":"The site is still starting."}'; exit 0; }
+core() { [ "$1" = wp-content ] || [ "$1" = voroa-db ] || [ "$1" = voroa ] || grep -Fxq -- "$1" "$ORIG/core.txt"; }
+broken=""
+
+# gone: what an earlier run put here and the customer has since removed
+if [ -f "$LIST" ]; then
+  while IFS= read -r -d '' n; do
+    [ "$n" = wp-config.php ] || core "$n" || [ -e "$STORE/$n" ] || rm -f -- "$WP/$n"
+  done < "$LIST"
+fi
+: > "$LIST"
+while IFS= read -r -d '' p; do
+  n="${p##*/}"
+  { [ "$n" = wp-config.php ] || core "$n" || [ -L "$p" ]; } && continue
+  if [ -d "$p" ]; then
+    [ -L "$WP/$n" ] || { rm -f -- "$WP/$n"; ln -s "$STORE/$n" "$WP/$n"; }
+  elif [ -f "$p" ]; then
+    take "$p" "$WP/.voroa-new" && { rm -f -- "$WP/$n"; mv -T -- "$WP/.voroa-new" "$WP/$n"; }
+  else continue; fi
+  printf '%s\0' "$n" >> "$LIST"
+done < <(as_www find "$STORE" -mindepth 1 -maxdepth 1 -print0)
+rm -f "$WP/.voroa-new"
+
+C="$STORE/wp-config.php"; NEW="$WP/.voroa-config-new.php"
+if [ -f "$C" ] && [ ! -L "$C" ] && take "$C" "$NEW"; then
+  if ! cmp -s "$NEW" "$WP/wp-config.php"; then
+    # Same folder, so __DIR__ is right. On a save the site must really load with it; at a start only the syntax is
+    # checked (the database may still be coming up).
+    if ! as_www php -l "$NEW" >/dev/null 2>&1; then broken=1
+    elif [ "$BOOT" != --boot ] && ! as_www env WP_CONFIG_PATH="$NEW" HOME=/tmp timeout 40 php /usr/local/bin/wp --path="$WP" --skip-plugins --skip-themes core is-installed >&2; then broken=1; fi
+    if [ -z "$broken" ]; then mv "$NEW" "$WP/wp-config.php"
+    elif [ "$BOOT" != --boot ]; then
+      if cmp -s "$WP/wp-config.php" "$ORIG/wp-config.php"; then rm -f "$C"; else as_www tee "$C" < "$WP/wp-config.php" >/dev/null; fi
+    fi
+  fi
+elif ! cmp -s "$ORIG/wp-config.php" "$WP/wp-config.php"; then
+  cp "$ORIG/wp-config.php" "$NEW" && chmod 644 "$NEW" && mv "$NEW" "$WP/wp-config.php"
+fi
+rm -f "$NEW"
+if [ -n "$broken" ]; then
+  [ "$BOOT" = --boot ] && echo "[voroa-wp] the site's wp-config.php has a PHP error - started with the original" >&2
+  echo '{"ok":false,"code":"config_broken","error":"Not saved: the site does not open with this wp-config.php. The one before it is still in use."}'; exit 0
+fi
+if [ -n "$big" ]; then echo '{"ok":false,"code":"too_big","error":"A file beside WordPress can be up to 20 MB, and all of them 100 MB. Move the bigger ones into wp-content."}'; exit 0; fi
+echo '{"ok":true}'

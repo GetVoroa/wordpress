@@ -3,15 +3,20 @@
 // voroa-fm - the Managed WordPress file manager's ONE program (Voroa plan 2026-11-13 PR C, CTO r1 D2/H2).
 // Runs as www-data via `docker exec -i -u www-data`. The request arrives as base64(JSON) on STDIN - never on the
 // command line, never inside a shell string. Every path is jailed by realpath to wp-content; symlinks are refused.
-// base:"site" (r7) = paths start at the WordPress folder: "wp-content/..." is the same jail as above, everything else
-// (wp-admin, wp-includes, the root files) is READ ONLY - those files belong to the image and a change would be lost at
-// the next deploy.
+// base:"site" (r7) = paths start at the WordPress folder: "wp-content/..." is the same jail as above. WordPress's own
+// files (wp-admin, wp-includes, its root files) are READ ONLY - they belong to the image and a change would be lost at
+// the next deploy. Everything ELSE in the WordPress folder, and wp-config.php, is the customer's (r8): it is kept in
+// STORE on the site's disk, and voroa-root puts it in place - an answer with apply:true asks the caller to run it.
 // Output: one JSON object on stdout. Exit 0 always (the caller reads ok/error), except on a broken request.
 declare(strict_types=1);
 
 const SITE = '/var/www/html';
 const ROOT = '/var/www/html/wp-content';
+const STORE = '/data/voroa/root'; // its parent belongs to root, so the web user can never swap it for a link
+const CORE = '/usr/share/voroa-root/core.txt'; // the names WordPress itself has in its folder, listed at image build
+const CONFIG = 'wp-config.php';
 const MAX_EDIT = 1048576;        // 1 MB: the editor opens text files up to this size
+const MAX_TOP = 20971520;        // 20 MB: one file next to wp-config.php (voroa-root enforces it and the total too)
 const MAX_UPLOAD = 67108864;     // 64 MB: same as PHP's upload limit
 const MAX_DOWNLOAD = 20971520;   // 20 MB: bigger files are downloaded over SFTP
 const MAX_LIST = 2000;
@@ -58,58 +63,80 @@ function jail(string $root, $rel, bool $mustExist): string {
 // The two views meet here. locate = a path to READ (either view); own = a path to CHANGE (wp-content only).
 function clean($rel): string { return is_string($rel) ? trim(str_replace('\\', '/', $rel), '/') : ''; }
 function inContent(string $rel): bool { return $rel === 'wp-content' || strpos($rel, 'wp-content/') === 0; }
+function top(string $c): string { return explode('/', $c)[0]; }
+function isCore(string $name): bool {
+	static $names = null;
+	$names ??= array_merge(file(CORE, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [], ['wp-content', 'voroa-db']);
+	return in_array($name, $names, true);
+}
 function locate(string $root, bool $site, $rel): string {
 	if (!$site) return jail($root, $rel, true);
 	$c = clean($rel);
-	return inContent($c) ? jail($root, substr($c, 11), true) : jail(SITE, $rel, true);
+	if (inContent($c)) return jail($root, substr($c, 11), true);
+	return $c !== '' && !isCore(top($c)) ? jail(STORE, $rel, true) : jail(SITE, $rel, true);
 }
+function applies(string $abs): array { return strpos($abs, STORE . '/') === 0 ? ['apply' => true] : []; }
 function own(string $root, bool $site, $rel, bool $mustExist): string {
 	if (!$site) return jail($root, $rel, $mustExist);
 	$c = clean($rel);
-	if (!inContent($c)) fail('read_only', 'This is part of WordPress itself, so it cannot be changed here. Your own files go in wp-content.');
-	return jail($root, substr($c, 11), $mustExist);
+	if (inContent($c)) return jail($root, substr($c, 11), $mustExist);
+	if ($c === '') fail('bad_path', 'That path is not allowed.');
+	if (isCore(top($c)) && $c !== CONFIG) fail('read_only', 'This is part of WordPress itself, so it cannot be changed here. Every WordPress update replaces it.');
+	if ($c === CONFIG && $mustExist) fail('read_only', 'wp-config.php can be edited, but not moved or renamed.');
+	return jail(STORE, $rel, $mustExist);
 }
 // walk($abs, $visit) - every file and folder under $abs, itself first. Links are skipped, and so is wp-content/voroa.
 function walk(string $root, string $abs, callable $visit): void {
-	if (is_link($abs) || in_array(relOf($root, $abs), HIDDEN, true)) return;
+	if (is_link($abs) || in_array($abs, array_map(fn($h) => $root . '/' . $h, HIDDEN), true)) return;
 	$visit($abs);
 	if (!is_dir($abs)) return;
 	foreach (scandir($abs) ?: [] as $n) { if ($n !== '.' && $n !== '..') walk($root, $abs . '/' . $n, $visit); }
 }
 // room($bytes) - refuse work that is too big or would leave the site's database without space.
 function room(string $root, float $bytes): void {
-	if ($bytes > MAX_ARCHIVE) fail('too_big', 'That is over 1 GB. Use SFTP for it.');
+	if ($bytes > MAX_ARCHIVE) fail('too_big', 'That is over 1 GB. Do it over SSH.');
 	if (@disk_free_space($root) - $bytes < KEEP_FREE) fail('no_space', 'There is not enough free disk space for that.');
 }
 function measure(string $root, array $paths): void {
 	$bytes = 0.0; $n = 0;
 	foreach ($paths as $p) walk($root, $p, function (string $f) use (&$bytes, &$n) {
 		if (is_file($f)) $bytes += filesize($f);
-		if (++$n > MAX_ENTRIES) fail('too_big', 'That is too many files. Use SFTP for it.');
+		if (++$n > MAX_ENTRIES) fail('too_big', 'That is too many files. Do it over SSH.');
 	});
 	room($root, $bytes);
+}
+// A PHP file with a syntax error takes the whole site down: refuse it, with the line, before it is written.
+function lint(string $path, string $data): void {
+	if (!preg_match('/\.php$/i', $path) || strlen($data) > MAX_EDIT) return;
+	try { token_get_all($data, TOKEN_PARSE); }
+	catch (\ParseError $e) { fail('bad_php', 'Not saved: PHP error on line ' . $e->getLine() . ' (' . $e->getMessage() . ').'); }
 }
 function relOf(string $root, string $abs): string { return ltrim(substr($abs, strlen($root)), '/'); }
 
 switch ($req['op']) {
 	case 'list': {
 		$dir = locate($root, $site, $req['path'] ?? '');
-		$inside = $dir === $root || strpos($dir, $root . '/') === 0;
+		$atTop = $site && $dir === SITE;
+		$inStore = strpos($dir, STORE . '/') === 0;
+		$inside = !$inStore && ($dir === $root || strpos($dir, $root . '/') === 0);
 		if (!is_dir($dir)) fail('not_a_folder', 'That is not a folder.');
 		$items = [];
-		foreach (scandir($dir) ?: [] as $name) {
+		// The WordPress folder = WordPress's own names + the customer's files from STORE.
+		$names = $atTop ? array_merge(array_filter(scandir(SITE) ?: [], 'isCore'), array_filter(scandir(STORE) ?: [], fn($n) => !isCore($n))) : (scandir($dir) ?: []);
+		foreach ($names as $name) {
 			if ($name === '.' || $name === '..') continue;
 			if ($dir === $root && in_array($name, HIDDEN, true)) continue;
-			$p = $dir . '/' . $name;
+			$p = ($atTop && !isCore($name) ? STORE : $dir) . '/' . $name;
 			$content = $site && $p === ROOT; // the image links it to the site's disk
 			$items[] = ['name' => $name, 'type' => is_link($p) && !$content ? 'link' : (is_dir($p) ? 'folder' : 'file'),
 				'size' => is_file($p) ? filesize($p) : null, 'modified' => @filemtime($p) ?: null,
-				'mode' => sprintf('%o', (int) @fileperms($p) & 0777)];
+				'mode' => sprintf('%o', (int) @fileperms($p) & 0777)]
+				+ ($atTop && isCore($name) && $name !== CONFIG ? ['locked' => true] : []);
 			if (count($items) >= MAX_LIST) break;
 		}
-		$shown = !$site ? relOf($root, $dir) : ($inside ? rtrim('wp-content/' . relOf($root, $dir), '/') : relOf(SITE, $dir));
+		$shown = !$site ? relOf($root, $dir) : ($inside ? rtrim('wp-content/' . relOf($root, $dir), '/') : relOf($inStore ? STORE : SITE, $dir));
 		out(['ok' => true, 'path' => $shown, 'items' => $items, 'truncated' => count($items) >= MAX_LIST]
-			+ ($site ? ['base' => 'site', 'readOnly' => !$inside] : []));
+			+ ($site ? ['base' => 'site', 'readOnly' => !$inside && !$atTop && !$inStore] : []));
 	}
 	case 'read': {
 		$f = locate($root, $site, $req['path'] ?? '');
@@ -117,7 +144,7 @@ switch ($req['op']) {
 		$size = filesize($f);
 		$asDownload = !empty($req['download']);
 		if (!$asDownload && $size > MAX_EDIT) fail('too_big', 'Files over 1 MB open as a download, not in the editor.');
-		if ($asDownload && $size > MAX_DOWNLOAD) fail('too_big', 'Files over 20 MB are downloaded over SFTP.');
+		if ($asDownload && $size > MAX_DOWNLOAD) fail('too_big', 'Files over 20 MB cannot be downloaded here. Contact support for a copy.');
 		$data = (string) file_get_contents($f);
 		if (!$asDownload && !mb_check_encoding($data, 'UTF-8')) fail('not_text', 'This file is not text. Download it instead.');
 		out(['ok' => true, 'size' => $size, 'contentB64' => base64_encode($data)]);
@@ -127,18 +154,20 @@ switch ($req['op']) {
 		if (is_dir($f)) fail('is_folder', 'A folder has that name.');
 		$data = base64_decode((string) ($req['contentB64'] ?? ''), true);
 		if ($data === false) fail('bad_request', 'The file content could not be read.');
-		if (strlen($data) > MAX_UPLOAD) fail('too_big', 'Files over 64 MB are uploaded over SFTP.');
+		if (strlen($data) > MAX_UPLOAD) fail('too_big', 'Files over 64 MB cannot be uploaded here. Open SSH on the site and fetch the file from a link with curl -O.');
+		if (dirname($f) === STORE && strlen($data) > MAX_TOP) fail('too_big', 'A file here can be up to 20 MB. Put bigger files in wp-content.');
+		lint($f, $data);
 		if (file_put_contents($f . '.voroa-tmp', $data) === false || !rename($f . '.voroa-tmp', $f)) {
 			@unlink($f . '.voroa-tmp');
 			fail('write_failed', 'The file could not be saved.');
 		}
-		out(['ok' => true, 'size' => strlen($data)]);
+		out(['ok' => true, 'size' => strlen($data)] + applies($f));
 	}
 	case 'mkdir': {
 		$d = own($root, $site, $req['path'] ?? '', false);
 		if (file_exists($d)) fail('exists', 'Something with that name already exists.');
 		if (!mkdir($d, 0755)) fail('write_failed', 'The folder could not be created.');
-		out(['ok' => true]);
+		out(['ok' => true] + applies($d));
 	}
 	case 'rename': {
 		$from = own($root, $site, $req['path'] ?? '', true);
@@ -146,11 +175,15 @@ switch ($req['op']) {
 		if ($from === $root) fail('bad_path', 'That path is not allowed.');
 		if (file_exists($to)) fail('exists', 'Something with that name already exists.');
 		if (strpos($to, $from . '/') === 0) fail('bad_path', 'A folder cannot go inside itself.');
+		if (basename($to) === CONFIG && dirname($to) === STORE) fail('exists', 'Something with that name already exists.');
 		if (!rename($from, $to)) fail('write_failed', 'It could not be renamed.');
-		out(['ok' => true]);
+		out(['ok' => true] + applies($from) + applies($to));
 	}
 	case 'delete': {
-		$t = own($root, $site, $req['path'] ?? '', true);
+		// Deleting wp-config.php brings back the one the site came with.
+		$c = clean($req['path'] ?? '');
+		if ($site && $c === CONFIG && !is_file(STORE . '/' . CONFIG)) fail('read_only', 'This is the wp-config.php the site came with. WordPress needs it.');
+		$t = $site && $c === CONFIG ? jail(STORE, CONFIG, true) : own($root, $site, $req['path'] ?? '', true);
 		if ($t === $root) fail('bad_path', 'That path is not allowed.');
 		$rm = function (string $p) use (&$rm): bool {
 			if (is_link($p) || is_file($p)) return unlink($p);
@@ -158,12 +191,13 @@ switch ($req['op']) {
 			return rmdir($p);
 		};
 		if (!$rm($t)) fail('write_failed', 'It could not be deleted completely.');
-		out(['ok' => true]);
+		out(['ok' => true] + applies($t));
 	}
 	case 'copy': {
-		$from = own($root, $site, $req['path'] ?? '', true);
+		$from = locate($root, $site, $req['path'] ?? '');
 		$to = own($root, $site, $req['newPath'] ?? '', false);
-		if ($from === $root) fail('bad_path', 'That path is not allowed.');
+		if (basename($to) === CONFIG && dirname($to) === STORE) fail('exists', 'Something with that name already exists.');
+		if ($from === $root || $from === SITE) fail('bad_path', 'That path is not allowed.');
 		if (file_exists($to)) fail('exists', 'Something with that name already exists.');
 		if (strpos($to, $from . '/') === 0) fail('bad_path', 'A folder cannot go inside itself.');
 		measure($root, [$from]);
@@ -171,11 +205,12 @@ switch ($req['op']) {
 			$d = $to . substr($p, strlen($from));
 			if (!(is_dir($p) ? mkdir($d, 0755) : copy($p, $d))) fail('write_failed', 'It could not be copied completely.');
 		});
-		out(['ok' => true]);
+		out(['ok' => true] + applies($to));
 	}
 	case 'chmod': {
 		$t = own($root, $site, $req['path'] ?? '', true);
 		if ($t === $root) fail('bad_path', 'That path is not allowed.');
+		if (dirname($t) === STORE && is_file($t)) fail('bad_mode', 'Files next to wp-config.php always have 644 permissions.');
 		// The owner always keeps read (and enter, on a folder): without it neither the site nor this tool can open it.
 		$mode = (string) ($req['mode'] ?? '');
 		if (!preg_match('/^[4-7][0-7][0-7]$/', $mode) || (is_dir($t) && !(octdec($mode) & 0100))) fail('bad_mode', 'Those permissions are not allowed.');
@@ -187,8 +222,8 @@ switch ($req['op']) {
 		if (!is_array($list) || !$list || count($list) > 200) fail('bad_request', 'Choose what to compress.');
 		$from = [];
 		foreach ($list as $p) {
-			$a = own($root, $site, $p, true);
-			if ($a === $root) fail('bad_path', 'That path is not allowed.');
+			$a = locate($root, $site, $p);
+			if ($a === $root || $a === SITE) fail('bad_path', 'That path is not allowed.');
 			$from[] = $a;
 		}
 		$to = own($root, $site, $req['newPath'] ?? '', false);
@@ -202,15 +237,15 @@ switch ($req['op']) {
 			walk($root, $a, function (string $p) use ($z, $cut) { is_dir($p) ? $z->addEmptyDir(substr($p, $cut)) : $z->addFile($p, substr($p, $cut)); });
 		}
 		if (!$z->close() || !rename($to . '.voroa-tmp', $to)) { @unlink($to . '.voroa-tmp'); fail('write_failed', 'The zip could not be created.'); }
-		out(['ok' => true, 'size' => filesize($to)]);
+		out(['ok' => true, 'size' => filesize($to)] + applies($to));
 	}
 	case 'unzip': {
 		$zip = own($root, $site, $req['path'] ?? '', true);
-		$dest = own($root, $site, $req['newPath'] ?? '', true);
+		$dest = $site && clean($req['newPath'] ?? '') === '' ? (realpath(STORE) ?: STORE) : own($root, $site, $req['newPath'] ?? '', true);
 		if (!is_dir($dest)) fail('not_a_folder', 'That is not a folder.');
 		$z = new ZipArchive();
 		if (!is_file($zip) || $z->open($zip) !== true) fail('bad_zip', 'That zip file could not be opened.');
-		if ($z->numFiles > MAX_ENTRIES) fail('too_big', 'That is too many files. Use SFTP for it.');
+		if ($z->numFiles > MAX_ENTRIES) fail('too_big', 'That is too many files. Do it over SSH.');
 		// Check EVERY name before writing one: no absolute path, no "..", nothing into wp-content/voroa, nothing through a link.
 		$bytes = 0.0; $names = [];
 		for ($i = 0; $i < $z->numFiles; $i++) {
@@ -223,7 +258,8 @@ switch ($req['op']) {
 				$at .= '/' . $seg;
 				if (is_link($at)) fail('bad_zip', 'The zip would write through a link.');
 			}
-			if (in_array(explode('/', relOf($root, $at))[0], HIDDEN, true)) fail('bad_zip', 'The zip has a folder name that is not allowed.');
+			if ($dest === $root && in_array($parts[0], HIDDEN, true)) fail('bad_zip', 'The zip has a folder name that is not allowed.');
+			if ($dest === STORE && (isCore($parts[0]) || in_array($parts[0], HIDDEN, true))) fail('read_only', 'The zip has WordPress\'s own files in it (' . $parts[0] . '). Extract it into a new folder, then move what you need.');
 			$bytes += (float) $st['size'];
 			$names[$i] = [$at, substr($name, -1) === '/'];
 		}
@@ -242,7 +278,7 @@ switch ($req['op']) {
 			if ($left < 0) { @unlink($at); fail('bad_zip', 'That zip file is damaged.'); }
 			$n++;
 		}
-		out(['ok' => true, 'files' => $n]);
+		out(['ok' => true, 'files' => $n] + ($dest === STORE ? ['apply' => true] : []));
 	}
 	default:
 		fail('bad_op', 'That action is not available.');

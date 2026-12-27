@@ -45,7 +45,7 @@ jobs:
           ok delete "$(fm '{"op":"delete","path":"themes/note2.txt"}')"
           # r7: the whole WordPress folder - core is read only, wp-content is the same jail
           r=$(fm '{"op":"list","base":"site","path":""}'); ok site-list "$r"
-          echo "$r" | jq -e '.base=="site" and .readOnly==true and (.items|any(.name=="wp-admin" and .type=="folder")) and (.items|any(.name=="wp-content" and .type=="folder"))' >/dev/null || { echo "FAIL site list: $r"; exit 1; }
+          echo "$r" | jq -e '.base=="site" and .readOnly==false and (.items|any(.name=="wp-admin" and .type=="folder")) and (.items|any(.name=="wp-content" and .type=="folder"))' >/dev/null || { echo "FAIL site list: $r"; exit 1; }
           r=$(fm '{"op":"list","base":"site","path":"wp-content"}'); echo "$r" | jq -e '.readOnly==false and .path=="wp-content" and (.items|all(.name!="voroa"))' >/dev/null || { echo "FAIL site wp-content: $r"; exit 1; }
           fm '{"op":"list","path":""}' | jq -e 'has("base")|not' >/dev/null || { echo "FAIL: old view changed"; exit 1; }
           ok site-read "$(fm '{"op":"read","base":"site","path":"wp-includes/version.php"}')"
@@ -80,6 +80,50 @@ jobs:
           mkzip voroa/salts.php; no zip-into-salts "$(fm '{"op":"unzip","base":"site","path":"wp-content/uploads/bad.zip","newPath":"wp-content"}')" bad_zip
           docker exec site ln -s /tmp /var/www/html/wp-content/uploads/t3/out
           mkzip out/x.txt; no zip-link "$(fm '{"op":"unzip","base":"site","path":"wp-content/uploads/bad.zip","newPath":"wp-content/uploads/t3"}')" bad_zip
+          # r8: the customer's own files next to WordPress, and wp-config.php
+          root() { docker exec -i -u root site /usr/local/bin/voroa-root </dev/null; }
+          code() { curl -s -o /dev/null -w '%{http_code}' "http://localhost:8080$1"; }
+          put() { fm "{\"op\":\"write\",\"base\":\"site\",\"path\":\"$1\",\"contentB64\":\"$(printf '%s' "$2" | base64 -w0)\"}"; }
+          r=$(put ads.txt hello); ok own-write "$r"; echo "$r" | jq -e '.apply==true' >/dev/null || { echo "FAIL no apply: $r"; exit 1; }
+          ok own-apply "$(root)"; [ "$(curl -s http://localhost:8080/ads.txt)" = hello ] || { echo "FAIL ads.txt not served"; exit 1; }
+          ok own-mkdir "$(fm '{"op":"mkdir","base":"site","path":"promo"}')"; ok own-in "$(put promo/a.txt inside)"; root
+          [ "$(curl -s http://localhost:8080/promo/a.txt)" = inside ] || { echo "FAIL promo not served"; exit 1; }
+          fm '{"op":"list","base":"site","path":""}' | jq -e '.readOnly==false and (.items|any(.name=="ads.txt" and (has("locked")|not))) and (.items|any(.name=="wp-admin" and .locked)) and (.items|any(.name=="index.php" and .locked)) and (.items|any(.name=="wp-config.php" and (has("locked")|not)))' >/dev/null || { echo "FAIL top list"; exit 1; }
+          fm '{"op":"list","base":"site","path":"promo"}' | jq -e '.readOnly==false and .path=="promo" and .items[0].name=="a.txt"' >/dev/null || { echo "FAIL promo list"; exit 1; }
+          fm '{"op":"list","base":"site","path":"wp-admin"}' | jq -e '.readOnly==true' >/dev/null || { echo "FAIL wp-admin list"; exit 1; }
+          no own-core "$(put wp-login.php x)" read_only
+          no own-core-dir "$(put wp-includes/x.php x)" read_only
+          no config-move "$(fm '{"op":"rename","base":"site","path":"wp-config.php","newPath":"x.php"}')" read_only
+          no config-orig-delete "$(fm '{"op":"delete","base":"site","path":"wp-config.php"}')" read_only
+          no php-lint "$(put wp-content/themes/bad.php '<?php if (')" bad_php
+          no top-unzip-core "$(docker exec -u www-data site php -r '$z=new ZipArchive();$z->open("/data/wp-content/uploads/core.zip",9);$z->addFromString("wp-admin/x.php","x");$z->close();'; fm '{"op":"unzip","base":"site","path":"wp-content/uploads/core.zip","newPath":""}')" read_only
+          ok core-copy "$(fm '{"op":"copy","base":"site","path":"wp-config.php","newPath":"wp-content/uploads/cfg.txt"}')"
+          CFG=$(docker exec site cat /var/www/html/wp-config.php)
+          MARK="define('VOROA_CI_MARK', 'yes');"; GOOD="<?php $MARK${CFG#<?php}"
+          ok cfg-write "$(put wp-config.php "$GOOD")"; ok cfg-apply "$(root)"
+          [ "$(docker exec -u www-data site wp --path=/var/www/html eval 'echo VOROA_CI_MARK;')" = yes ] || { echo "FAIL: edited wp-config not used"; exit 1; }
+          ok cfg-bad-write "$(put wp-config.php '<?php define("DB_NAME","nope"); define("DB_USER","nope"); define("DB_PASSWORD","x"); define("DB_HOST","localhost"); $table_prefix="wp_"; if(!defined("ABSPATH")) define("ABSPATH", __DIR__."/"); require_once ABSPATH."wp-settings.php";')"
+          no cfg-bad-apply "$(root)" config_broken
+          docker exec site grep -q VOROA_CI_MARK /var/www/html/wp-config.php /data/voroa/root/wp-config.php || { echo "FAIL: the good wp-config was not kept"; exit 1; }
+          docker exec site cmp /var/www/html/wp-config.php /data/voroa/root/wp-config.php || { echo "FAIL: store and site differ"; exit 1; }
+          docker exec site ln -s /etc/shadow /data/voroa/root/shadow.txt; ok link-apply "$(root)"
+          docker exec site test -e /var/www/html/shadow.txt && { echo "FAIL: a link was placed"; exit 1; }
+          ok dump-put "$(put wp-content/uploads/d.sql secret)"; ok dump-dir "$(fm '{"op":"mkdir","base":"site","path":"wp-content/voroa-export"}')"; ok dump-put2 "$(put wp-content/voroa-export/x.txt secret)"
+          for p in /wp-content/uploads/d.sql /wp-content/voroa-export/x.txt /wp-content/voroa/salts.php; do [ "$(code $p)" = 403 ] || { echo "FAIL: $p is public"; exit 1; }; done
+          docker exec -u www-data site sh -c 'mv /data/voroa/root /data/voroa/r2 2>/dev/null || rm -rf /data/voroa/root/../root 2>/dev/null; true'; docker exec site sh -c 'test -d /data/voroa/root && ! test -L /data/voroa/root' || { echo "FAIL: the web user swapped the store"; exit 1; }
+          docker exec -u www-data site truncate -s 300M /data/voroa/root/huge.bin; no huge "$(root)" too_big; docker exec site test -e /var/www/html/huge.bin && { echo "FAIL: huge file placed"; exit 1; }
+          docker exec site rm /data/voroa/root/huge.bin
+          [ "$(code /wp-config.php)" = 403 ] || { echo "FAIL: wp-config public"; exit 1; }
+          ok back1 "$(put ads.txt hello)"; fm '{"op":"mkdir","base":"site","path":"promo"}' >/dev/null; ok back2 "$(put promo/a.txt inside)"; ok back3 "$(put wp-config.php "$GOOD")"; ok back4 "$(root)"
+          docker exec -u www-data site touch /var/www/html/x 2>/dev/null && { echo "FAIL: the web user can write the WordPress folder"; exit 1; }
+          docker restart -t 30 site >/dev/null
+          for i in $(seq 1 60); do [ "$(code /ads.txt)" = 200 ] && docker exec -u www-data site wp --path=/var/www/html core is-installed >/dev/null 2>&1 && break; sleep 2; done
+          [ "$(curl -s http://localhost:8080/promo/a.txt)" = inside ] || { echo "FAIL: own files lost at restart"; exit 1; }
+          docker cp site:/data/voroa/root /tmp/store && docker exec site sh -c 'rm /var/www/html/ads.txt && cp /usr/share/voroa-root/wp-config.php /var/www/html/wp-config.php' && ok reapply "$(docker exec site /usr/local/bin/voroa-root --boot)"
+          [ "$(code /ads.txt)" = 200 ] && docker exec site grep -q VOROA_CI_MARK /var/www/html/wp-config.php || { echo "FAIL: a fresh image does not get the files back"; exit 1; }
+          ok own-delete "$(fm '{"op":"delete","base":"site","path":"ads.txt"}')"; ok own-delete2 "$(fm '{"op":"delete","base":"site","path":"promo"}')"; ok cfg-delete "$(fm '{"op":"delete","base":"site","path":"wp-config.php"}')"; ok clean-apply "$(root)"
+          docker exec site sh -c '! test -e /var/www/html/ads.txt && ! test -L /var/www/html/promo && cmp /usr/share/voroa-root/wp-config.php /var/www/html/wp-config.php' || { echo "FAIL: removed files stayed"; exit 1; }
+          docker exec site rm -rf /var/www/html/wp-content/uploads/core.zip /var/www/html/wp-content/uploads/cfg.txt /data/voroa/root/shadow.txt
           docker exec site rm -rf /var/www/html/wp-content/uploads/t1 /var/www/html/wp-content/uploads/t2 /var/www/html/wp-content/uploads/t3 /var/www/html/wp-content/uploads/t.zip /var/www/html/wp-content/uploads/bad.zip
           docker exec -u www-data site wp --path=/var/www/html core is-installed || { echo "FAIL: the site broke"; exit 1; }
           no badop "$(fm '{"op":"exec","path":""}')" bad_op
