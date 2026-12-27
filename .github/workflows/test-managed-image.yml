@@ -43,6 +43,45 @@ jobs:
           r=$(fm '{"op":"read","path":"themes/note.txt"}'); ok read "$r"; echo "$r" | grep -q "\"contentB64\":\"aGk=\"" || { echo "FAIL read content"; exit 1; }
           ok rename "$(fm '{"op":"rename","path":"themes/note.txt","newPath":"themes/note2.txt"}')"
           ok delete "$(fm '{"op":"delete","path":"themes/note2.txt"}')"
+          # r7: the whole WordPress folder - core is read only, wp-content is the same jail
+          r=$(fm '{"op":"list","base":"site","path":""}'); ok site-list "$r"
+          echo "$r" | jq -e '.base=="site" and .readOnly==true and (.items|any(.name=="wp-admin" and .type=="folder")) and (.items|any(.name=="wp-content" and .type=="folder"))' >/dev/null || { echo "FAIL site list: $r"; exit 1; }
+          r=$(fm '{"op":"list","base":"site","path":"wp-content"}'); echo "$r" | jq -e '.readOnly==false and .path=="wp-content" and (.items|all(.name!="voroa"))' >/dev/null || { echo "FAIL site wp-content: $r"; exit 1; }
+          fm '{"op":"list","path":""}' | jq -e 'has("base")|not' >/dev/null || { echo "FAIL: old view changed"; exit 1; }
+          ok site-read "$(fm '{"op":"read","base":"site","path":"wp-includes/version.php"}')"
+          no site-salts "$(fm '{"op":"read","base":"site","path":"wp-content/voroa/salts.php"}')" bad_path
+          no site-escape "$(fm '{"op":"read","base":"site","path":"../../../data/voroa/db.php"}')" bad_path
+          no site-link "$(fm '{"op":"read","base":"site","path":"wp-content/link-out"}')" bad_path
+          no core-write "$(fm '{"op":"write","base":"site","path":"index.php","contentB64":""}')" read_only
+          no core-delete "$(fm '{"op":"delete","base":"site","path":"wp-admin"}')" read_only
+          no content-delete "$(fm '{"op":"delete","base":"site","path":"wp-content"}')" bad_path
+          no into-core "$(fm '{"op":"rename","base":"site","path":"wp-content/themes","newPath":"wp-admin/themes"}')" read_only
+          ok mk "$(fm '{"op":"mkdir","base":"site","path":"wp-content/uploads/t1"}')"
+          ok mkw "$(fm "{\"op\":\"write\",\"base\":\"site\",\"path\":\"wp-content/uploads/t1/a.txt\",\"contentB64\":\"$(printf 'hi' | base64 -w0)\"}")"
+          docker exec site ln -s /data/voroa/db.php /var/www/html/wp-content/uploads/t1/link-in
+          ok copy "$(fm '{"op":"copy","base":"site","path":"wp-content/uploads/t1","newPath":"wp-content/uploads/t2"}')"
+          docker exec site test -e /var/www/html/wp-content/uploads/t2/link-in && { echo "FAIL: copy followed a link"; exit 1; }
+          no copy-self "$(fm '{"op":"copy","base":"site","path":"wp-content/uploads/t1","newPath":"wp-content/uploads/t1/x"}')" bad_path
+          no move-self "$(fm '{"op":"rename","base":"site","path":"wp-content/uploads/t1","newPath":"wp-content/uploads/t1/x"}')" bad_path
+          ok chmod "$(fm '{"op":"chmod","base":"site","path":"wp-content/uploads/t2/a.txt","mode":"600"}')"
+          [ "$(docker exec site stat -c %a /var/www/html/wp-content/uploads/t2/a.txt)" = 600 ] || { echo "FAIL chmod"; exit 1; }
+          no chmod-bad "$(fm '{"op":"chmod","base":"site","path":"wp-content/uploads/t2/a.txt","mode":"000"}')" bad_mode
+          no chmod-suid "$(fm '{"op":"chmod","base":"site","path":"wp-content/uploads/t2/a.txt","mode":"4755"}')" bad_mode
+          no chmod-dir "$(fm '{"op":"chmod","base":"site","path":"wp-content/uploads/t2","mode":"644"}')" bad_mode
+          ok zip "$(fm '{"op":"zip","base":"site","paths":["wp-content/uploads/t1"],"newPath":"wp-content/uploads/t.zip"}')"
+          no zip-salts "$(fm '{"op":"zip","base":"site","paths":["wp-content/voroa"],"newPath":"wp-content/uploads/s.zip"}')" bad_path
+          no zip-all "$(fm '{"op":"zip","base":"site","paths":["wp-content"],"newPath":"wp-content/uploads/s.zip"}')" bad_path
+          ok mk3 "$(fm '{"op":"mkdir","base":"site","path":"wp-content/uploads/t3"}')"
+          r=$(fm '{"op":"unzip","base":"site","path":"wp-content/uploads/t.zip","newPath":"wp-content/uploads/t3"}'); ok unzip "$r"
+          echo "$r" | jq -e '.files==1' >/dev/null || { echo "FAIL unzip count: $r"; exit 1; }
+          [ "$(docker exec site cat /var/www/html/wp-content/uploads/t3/t1/a.txt)" = hi ] || { echo "FAIL unzip content"; exit 1; }
+          mkzip() { docker exec -u www-data site php -r '$z=new ZipArchive();$z->open("/data/wp-content/uploads/bad.zip",9);$z->addFromString($argv[1],"x");$z->close();' "$1"; }
+          mkzip ../../evil.txt; no zip-slip "$(fm '{"op":"unzip","base":"site","path":"wp-content/uploads/bad.zip","newPath":"wp-content/uploads/t3"}')" bad_zip
+          mkzip voroa/salts.php; no zip-into-salts "$(fm '{"op":"unzip","base":"site","path":"wp-content/uploads/bad.zip","newPath":"wp-content"}')" bad_zip
+          docker exec site ln -s /tmp /var/www/html/wp-content/uploads/t3/out
+          mkzip out/x.txt; no zip-link "$(fm '{"op":"unzip","base":"site","path":"wp-content/uploads/bad.zip","newPath":"wp-content/uploads/t3"}')" bad_zip
+          docker exec site rm -rf /var/www/html/wp-content/uploads/t1 /var/www/html/wp-content/uploads/t2 /var/www/html/wp-content/uploads/t3 /var/www/html/wp-content/uploads/t.zip /var/www/html/wp-content/uploads/bad.zip
+          docker exec -u www-data site wp --path=/var/www/html core is-installed || { echo "FAIL: the site broke"; exit 1; }
           no badop "$(fm '{"op":"exec","path":""}')" bad_op
           ok plugins "$(wpx '{"op":"plugins"}')"
           ok activate "$(wpx '{"op":"plugin","action":"activate","name":"hello"}')"

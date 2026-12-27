@@ -3,14 +3,21 @@
 // voroa-fm - the Managed WordPress file manager's ONE program (Voroa plan 2026-11-13 PR C, CTO r1 D2/H2).
 // Runs as www-data via `docker exec -i -u www-data`. The request arrives as base64(JSON) on STDIN - never on the
 // command line, never inside a shell string. Every path is jailed by realpath to wp-content; symlinks are refused.
+// base:"site" (r7) = paths start at the WordPress folder: "wp-content/..." is the same jail as above, everything else
+// (wp-admin, wp-includes, the root files) is READ ONLY - those files belong to the image and a change would be lost at
+// the next deploy.
 // Output: one JSON object on stdout. Exit 0 always (the caller reads ok/error), except on a broken request.
 declare(strict_types=1);
 
+const SITE = '/var/www/html';
 const ROOT = '/var/www/html/wp-content';
 const MAX_EDIT = 1048576;        // 1 MB: the editor opens text files up to this size
 const MAX_UPLOAD = 67108864;     // 64 MB: same as PHP's upload limit
 const MAX_DOWNLOAD = 20971520;   // 20 MB: bigger files are downloaded over SFTP
 const MAX_LIST = 2000;
+const MAX_ARCHIVE = 1073741824;  // 1 GB: the most one copy, zip or unzip may read or write
+const KEEP_FREE = 209715200;     // 200 MB: the site's database lives on the same disk - never fill it
+const MAX_ENTRIES = 50000;
 const HIDDEN = ['voroa'];        // wp-content/voroa holds the salts - never listed, read or written
 
 function out(array $o): void { echo json_encode($o, JSON_UNESCAPED_SLASHES), "\n"; exit(0); }
@@ -22,6 +29,7 @@ if (!is_array($req) || !isset($req['op']) || !is_string($req['op'])) fail('bad_r
 
 $root = realpath(ROOT);
 if ($root === false) fail('not_ready', 'The site is still starting.');
+$site = ($req['base'] ?? '') === 'site';
 
 // rel -> absolute path inside the jail, or fail. $mustExist: the target itself must exist (else its parent must).
 function jail(string $root, $rel, bool $mustExist): string {
@@ -47,25 +55,64 @@ function jail(string $root, $rel, bool $mustExist): string {
 	if ($real !== $root && strpos($real, $root . '/') !== 0) fail('bad_path', 'That path is not allowed.');
 	return $real;
 }
+// The two views meet here. locate = a path to READ (either view); own = a path to CHANGE (wp-content only).
+function clean($rel): string { return is_string($rel) ? trim(str_replace('\\', '/', $rel), '/') : ''; }
+function inContent(string $rel): bool { return $rel === 'wp-content' || strpos($rel, 'wp-content/') === 0; }
+function locate(string $root, bool $site, $rel): string {
+	if (!$site) return jail($root, $rel, true);
+	$c = clean($rel);
+	return inContent($c) ? jail($root, substr($c, 11), true) : jail(SITE, $rel, true);
+}
+function own(string $root, bool $site, $rel, bool $mustExist): string {
+	if (!$site) return jail($root, $rel, $mustExist);
+	$c = clean($rel);
+	if (!inContent($c)) fail('read_only', 'This is part of WordPress itself, so it cannot be changed here. Your own files go in wp-content.');
+	return jail($root, substr($c, 11), $mustExist);
+}
+// walk($abs, $visit) - every file and folder under $abs, itself first. Links are skipped, and so is wp-content/voroa.
+function walk(string $root, string $abs, callable $visit): void {
+	if (is_link($abs) || in_array(relOf($root, $abs), HIDDEN, true)) return;
+	$visit($abs);
+	if (!is_dir($abs)) return;
+	foreach (scandir($abs) ?: [] as $n) { if ($n !== '.' && $n !== '..') walk($root, $abs . '/' . $n, $visit); }
+}
+// room($bytes) - refuse work that is too big or would leave the site's database without space.
+function room(string $root, float $bytes): void {
+	if ($bytes > MAX_ARCHIVE) fail('too_big', 'That is over 1 GB. Use SFTP for it.');
+	if (@disk_free_space($root) - $bytes < KEEP_FREE) fail('no_space', 'There is not enough free disk space for that.');
+}
+function measure(string $root, array $paths): void {
+	$bytes = 0.0; $n = 0;
+	foreach ($paths as $p) walk($root, $p, function (string $f) use (&$bytes, &$n) {
+		if (is_file($f)) $bytes += filesize($f);
+		if (++$n > MAX_ENTRIES) fail('too_big', 'That is too many files. Use SFTP for it.');
+	});
+	room($root, $bytes);
+}
 function relOf(string $root, string $abs): string { return ltrim(substr($abs, strlen($root)), '/'); }
 
 switch ($req['op']) {
 	case 'list': {
-		$dir = jail($root, $req['path'] ?? '', true);
+		$dir = locate($root, $site, $req['path'] ?? '');
+		$inside = $dir === $root || strpos($dir, $root . '/') === 0;
 		if (!is_dir($dir)) fail('not_a_folder', 'That is not a folder.');
 		$items = [];
 		foreach (scandir($dir) ?: [] as $name) {
 			if ($name === '.' || $name === '..') continue;
 			if ($dir === $root && in_array($name, HIDDEN, true)) continue;
 			$p = $dir . '/' . $name;
-			$items[] = ['name' => $name, 'type' => is_link($p) ? 'link' : (is_dir($p) ? 'folder' : 'file'),
-				'size' => is_file($p) ? filesize($p) : null, 'modified' => @filemtime($p) ?: null];
+			$content = $site && $p === ROOT; // the image links it to the site's disk
+			$items[] = ['name' => $name, 'type' => is_link($p) && !$content ? 'link' : (is_dir($p) ? 'folder' : 'file'),
+				'size' => is_file($p) ? filesize($p) : null, 'modified' => @filemtime($p) ?: null,
+				'mode' => sprintf('%o', (int) @fileperms($p) & 0777)];
 			if (count($items) >= MAX_LIST) break;
 		}
-		out(['ok' => true, 'path' => relOf($root, $dir), 'items' => $items, 'truncated' => count($items) >= MAX_LIST]);
+		$shown = !$site ? relOf($root, $dir) : ($inside ? rtrim('wp-content/' . relOf($root, $dir), '/') : relOf(SITE, $dir));
+		out(['ok' => true, 'path' => $shown, 'items' => $items, 'truncated' => count($items) >= MAX_LIST]
+			+ ($site ? ['base' => 'site', 'readOnly' => !$inside] : []));
 	}
 	case 'read': {
-		$f = jail($root, $req['path'] ?? '', true);
+		$f = locate($root, $site, $req['path'] ?? '');
 		if (!is_file($f)) fail('not_a_file', 'That is not a file.');
 		$size = filesize($f);
 		$asDownload = !empty($req['download']);
@@ -76,7 +123,7 @@ switch ($req['op']) {
 		out(['ok' => true, 'size' => $size, 'contentB64' => base64_encode($data)]);
 	}
 	case 'write': {
-		$f = jail($root, $req['path'] ?? '', false);
+		$f = own($root, $site, $req['path'] ?? '', false);
 		if (is_dir($f)) fail('is_folder', 'A folder has that name.');
 		$data = base64_decode((string) ($req['contentB64'] ?? ''), true);
 		if ($data === false) fail('bad_request', 'The file content could not be read.');
@@ -88,21 +135,22 @@ switch ($req['op']) {
 		out(['ok' => true, 'size' => strlen($data)]);
 	}
 	case 'mkdir': {
-		$d = jail($root, $req['path'] ?? '', false);
+		$d = own($root, $site, $req['path'] ?? '', false);
 		if (file_exists($d)) fail('exists', 'Something with that name already exists.');
 		if (!mkdir($d, 0755)) fail('write_failed', 'The folder could not be created.');
 		out(['ok' => true]);
 	}
 	case 'rename': {
-		$from = jail($root, $req['path'] ?? '', true);
-		$to = jail($root, $req['newPath'] ?? '', false);
+		$from = own($root, $site, $req['path'] ?? '', true);
+		$to = own($root, $site, $req['newPath'] ?? '', false);
 		if ($from === $root) fail('bad_path', 'That path is not allowed.');
 		if (file_exists($to)) fail('exists', 'Something with that name already exists.');
+		if (strpos($to, $from . '/') === 0) fail('bad_path', 'A folder cannot go inside itself.');
 		if (!rename($from, $to)) fail('write_failed', 'It could not be renamed.');
 		out(['ok' => true]);
 	}
 	case 'delete': {
-		$t = jail($root, $req['path'] ?? '', true);
+		$t = own($root, $site, $req['path'] ?? '', true);
 		if ($t === $root) fail('bad_path', 'That path is not allowed.');
 		$rm = function (string $p) use (&$rm): bool {
 			if (is_link($p) || is_file($p)) return unlink($p);
@@ -111,6 +159,90 @@ switch ($req['op']) {
 		};
 		if (!$rm($t)) fail('write_failed', 'It could not be deleted completely.');
 		out(['ok' => true]);
+	}
+	case 'copy': {
+		$from = own($root, $site, $req['path'] ?? '', true);
+		$to = own($root, $site, $req['newPath'] ?? '', false);
+		if ($from === $root) fail('bad_path', 'That path is not allowed.');
+		if (file_exists($to)) fail('exists', 'Something with that name already exists.');
+		if (strpos($to, $from . '/') === 0) fail('bad_path', 'A folder cannot go inside itself.');
+		measure($root, [$from]);
+		walk($root, $from, function (string $p) use ($from, $to) {
+			$d = $to . substr($p, strlen($from));
+			if (!(is_dir($p) ? mkdir($d, 0755) : copy($p, $d))) fail('write_failed', 'It could not be copied completely.');
+		});
+		out(['ok' => true]);
+	}
+	case 'chmod': {
+		$t = own($root, $site, $req['path'] ?? '', true);
+		if ($t === $root) fail('bad_path', 'That path is not allowed.');
+		// The owner always keeps read (and enter, on a folder): without it neither the site nor this tool can open it.
+		$mode = (string) ($req['mode'] ?? '');
+		if (!preg_match('/^[4-7][0-7][0-7]$/', $mode) || (is_dir($t) && !(octdec($mode) & 0100))) fail('bad_mode', 'Those permissions are not allowed.');
+		if (!chmod($t, octdec($mode))) fail('write_failed', 'The permissions could not be changed.');
+		out(['ok' => true]);
+	}
+	case 'zip': {
+		$list = $req['paths'] ?? null;
+		if (!is_array($list) || !$list || count($list) > 200) fail('bad_request', 'Choose what to compress.');
+		$from = [];
+		foreach ($list as $p) {
+			$a = own($root, $site, $p, true);
+			if ($a === $root) fail('bad_path', 'That path is not allowed.');
+			$from[] = $a;
+		}
+		$to = own($root, $site, $req['newPath'] ?? '', false);
+		if (!preg_match('/\.zip$/i', $to)) fail('bad_name', 'The file name must end in .zip.');
+		if (file_exists($to)) fail('exists', 'Something with that name already exists.');
+		measure($root, $from);
+		$z = new ZipArchive();
+		if ($z->open($to . '.voroa-tmp', ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) fail('write_failed', 'The zip could not be created.');
+		foreach ($from as $a) {
+			$cut = strlen(dirname($a)) + 1;
+			walk($root, $a, function (string $p) use ($z, $cut) { is_dir($p) ? $z->addEmptyDir(substr($p, $cut)) : $z->addFile($p, substr($p, $cut)); });
+		}
+		if (!$z->close() || !rename($to . '.voroa-tmp', $to)) { @unlink($to . '.voroa-tmp'); fail('write_failed', 'The zip could not be created.'); }
+		out(['ok' => true, 'size' => filesize($to)]);
+	}
+	case 'unzip': {
+		$zip = own($root, $site, $req['path'] ?? '', true);
+		$dest = own($root, $site, $req['newPath'] ?? '', true);
+		if (!is_dir($dest)) fail('not_a_folder', 'That is not a folder.');
+		$z = new ZipArchive();
+		if (!is_file($zip) || $z->open($zip) !== true) fail('bad_zip', 'That zip file could not be opened.');
+		if ($z->numFiles > MAX_ENTRIES) fail('too_big', 'That is too many files. Use SFTP for it.');
+		// Check EVERY name before writing one: no absolute path, no "..", nothing into wp-content/voroa, nothing through a link.
+		$bytes = 0.0; $names = [];
+		for ($i = 0; $i < $z->numFiles; $i++) {
+			$st = $z->statIndex($i);
+			$name = str_replace('\\', '/', (string) ($st['name'] ?? ''));
+			$parts = explode('/', rtrim($name, '/'));
+			if ($name === '' || $name[0] === '/' || strpos($name, "\0") !== false || array_intersect($parts, ['', '.', '..'])) fail('bad_zip', 'The zip has a file name that is not allowed.');
+			$at = $dest;
+			foreach ($parts as $seg) {
+				$at .= '/' . $seg;
+				if (is_link($at)) fail('bad_zip', 'The zip would write through a link.');
+			}
+			if (in_array(explode('/', relOf($root, $at))[0], HIDDEN, true)) fail('bad_zip', 'The zip has a folder name that is not allowed.');
+			$bytes += (float) $st['size'];
+			$names[$i] = [$at, substr($name, -1) === '/'];
+		}
+		room($root, $bytes);
+		$n = 0; $left = $bytes;
+		foreach ($names as $i => [$at, $isDir]) {
+			$folder = $isDir ? $at : dirname($at);
+			if (!is_dir($folder) && !mkdir($folder, 0755, true)) fail('write_failed', 'It could not be extracted completely.');
+			if ($isDir) continue;
+			$in = $z->getStream($z->getNameIndex($i));
+			$fh = is_dir($at) ? false : @fopen($at, 'wb');
+			if (!$in || !$fh) fail('write_failed', 'It could not be extracted completely.');
+			// the declared sizes were checked above; never write more than they said (a zip can lie)
+			$left -= (float) stream_copy_to_stream($in, $fh, (int) $left + 1);
+			fclose($in); fclose($fh);
+			if ($left < 0) { @unlink($at); fail('bad_zip', 'That zip file is damaged.'); }
+			$n++;
+		}
+		out(['ok' => true, 'files' => $n]);
 	}
 	default:
 		fail('bad_op', 'That action is not available.');
