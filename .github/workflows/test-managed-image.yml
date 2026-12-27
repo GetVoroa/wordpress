@@ -331,3 +331,53 @@ jobs:
       - name: Logs on failure
         if: failure()
         run: docker logs site 2>&1 | tail -80
+
+  # Its own job, side by side with the one above: a site on the published previous image moves to this one. Port 80, as
+  # on the platform - with a port in the address WordPress answers a redirect.
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -f managed/Dockerfile -t wpm-test .
+      - name: Update a site from the previous WordPress version
+        run: |
+          set -u
+          OLD=ghcr.io/getvoroa/wordpress:wpm-7.1.4-php8.4-mariadb10.11-r9; docker volume create up >/dev/null
+          start() { docker run -d --name "$1" -v up:/data -e WP_ADMIN_USER=admin -e WP_ADMIN_EMAIL=admin@example.com -e WP_ADMIN_PASSWORD=start-password-123 -e WP_HOME=http://localhost --memory 1g -p 80:3000 "$2" >/dev/null; }
+          up() { for i in $(seq 1 60); do docker exec -u www-data "$1" wp --path=/var/www/html core is-installed >/dev/null 2>&1 && [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost/)" = 200 ] && return 0; sleep 2; done; curl -sI http://localhost/ | head -5; docker logs "$1" 2>&1 | tail -30; return 1; }
+          w() { docker exec -u www-data "$1" wp --path=/var/www/html "${@:2}"; }
+          start old $OLD; up old; w old post create --post_title='before the update' --post_status=publish; w old option update db_version 60000
+          docker stop -t 30 old >/dev/null; docker rm old >/dev/null
+          start new wpm-test; up new
+          [ "$(w new core version)" = 7.1.5 ] || { echo "FAIL: version"; exit 1; }
+          [ "$(w new option get db_version)" = 61833 ] || { echo "FAIL: tables not updated"; exit 1; }
+          w new post list --field=post_title | grep -q 'before the update' || { echo "FAIL: post lost"; exit 1; }
+          [ "$(docker exec new sh -c 'ls /data/backup/preupdate-*.sql.gz | wc -l')" = 1 ] || { echo "FAIL: no copy"; exit 1; }
+          docker exec new sh -c 'zcat /data/backup/preupdate-*.sql.gz' | grep -q 'before the update' || { echo "FAIL: the copy is empty"; exit 1; }
+          docker restart -t 30 new >/dev/null; up new; [ "$(docker logs new 2>&1 | grep -c 'WordPress is now')" = 1 ] || { echo "FAIL: a restart updated again"; exit 1; }
+          # an older version than last time (a move back) keeps the copy from before the update
+          C1=$(docker exec new sh -c 'ls /data/backup/preupdate-*'); docker exec new sh -c 'echo 99.0 > /data/voroa/core-version'; docker restart -t 30 new >/dev/null; up new
+          [ "$(docker exec new sh -c 'ls /data/backup/preupdate-*')" = "$C1" ] || { echo "FAIL: going back replaced the copy"; exit 1; }
+          # tables that cannot be updated: the copy comes back and the container stops instead of serving
+          docker exec new sh -c 'echo 7.1.4 > /data/voroa/core-version; mariadb -uroot wordpress -e "UPDATE wp_options SET option_value=60000 WHERE option_name=\"db_version\""'
+          docker stop -t 30 new >/dev/null; docker rm new >/dev/null
+          cat > /tmp/badwp <<'WP'
+          #!/bin/sh
+          # stands in for wp: "update-db" really damages the site's tables, then fails
+          case "$*" in *update-db*)
+            PW=$(php -r 'include "/data/voroa/db.php"; echo VOROA_DB_PASSWORD;')
+            mariadb -uwordpress -p"$PW" wordpress -e "DELETE FROM wp_posts" && echo "posts deleted by the test"
+            exit 1;; esac
+          exit 0
+          WP
+          chmod 755 /tmp/badwp
+          docker run -d --name bad -v up:/data -v /tmp/badwp:/usr/local/bin/wp:ro --memory 1g wpm-test >/dev/null
+          for i in $(seq 1 60); do [ "$(docker inspect -f '{{.State.Running}}' bad)" = false ] && break; sleep 1; done
+          docker inspect -f '{{.State.ExitCode}}' bad | grep -qx 1 || { echo "FAIL: a failed update kept running"; docker logs bad; exit 1; }
+          docker logs bad 2>&1 | grep -q 'posts deleted by the test' || { echo "FAIL: the test did not damage the tables"; docker logs bad; exit 1; }
+          docker logs bad 2>&1 | grep -q 'the copy from before it is back' || { echo "FAIL: copy not put back"; docker logs bad; exit 1; }
+          docker rm bad >/dev/null; start old $OLD; up old
+          w old post list --field=post_title | grep -q 'before the update' || { echo "FAIL: the old version lost the post"; exit 1; }
+          echo "update ok"
