@@ -12,10 +12,11 @@ declare(strict_types=1);
 
 const SITE = '/var/www/html';
 const ROOT = '/var/www/html/wp-content';
-const STORE = '/data/wp-content/voroa/root';
+const STORE = '/data/voroa/root'; // its parent belongs to root, so the web user can never swap it for a link
 const CORE = '/usr/share/voroa-root/core.txt'; // the names WordPress itself has in its folder, listed at image build
 const CONFIG = 'wp-config.php';
 const MAX_EDIT = 1048576;        // 1 MB: the editor opens text files up to this size
+const MAX_TOP = 20971520;        // 20 MB: one file next to wp-config.php (voroa-root enforces it and the total too)
 const MAX_UPLOAD = 67108864;     // 64 MB: same as PHP's upload limit
 const MAX_DOWNLOAD = 20971520;   // 20 MB: bigger files are downloaded over SFTP
 const MAX_LIST = 2000;
@@ -34,7 +35,6 @@ if (!is_array($req) || !isset($req['op']) || !is_string($req['op'])) fail('bad_r
 $root = realpath(ROOT);
 if ($root === false) fail('not_ready', 'The site is still starting.');
 $site = ($req['base'] ?? '') === 'site';
-if ($site && !is_dir(STORE)) @mkdir(STORE, 0755, true);
 
 // rel -> absolute path inside the jail, or fail. $mustExist: the target itself must exist (else its parent must).
 function jail(string $root, $rel, bool $mustExist): string {
@@ -155,6 +155,7 @@ switch ($req['op']) {
 		$data = base64_decode((string) ($req['contentB64'] ?? ''), true);
 		if ($data === false) fail('bad_request', 'The file content could not be read.');
 		if (strlen($data) > MAX_UPLOAD) fail('too_big', 'Files over 64 MB are uploaded over SFTP.');
+		if (dirname($f) === STORE && strlen($data) > MAX_TOP) fail('too_big', 'A file here can be up to 20 MB. Put bigger files in wp-content.');
 		lint($f, $data);
 		if (file_put_contents($f . '.voroa-tmp', $data) === false || !rename($f . '.voroa-tmp', $f)) {
 			@unlink($f . '.voroa-tmp');

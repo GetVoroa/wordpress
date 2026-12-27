@@ -103,21 +103,26 @@ jobs:
           [ "$(docker exec -u www-data site wp --path=/var/www/html eval 'echo VOROA_CI_MARK;')" = yes ] || { echo "FAIL: edited wp-config not used"; exit 1; }
           ok cfg-bad-write "$(put wp-config.php '<?php define("DB_NAME","nope"); define("DB_USER","nope"); define("DB_PASSWORD","x"); define("DB_HOST","localhost"); $table_prefix="wp_"; if(!defined("ABSPATH")) define("ABSPATH", __DIR__."/"); require_once ABSPATH."wp-settings.php";')"
           no cfg-bad-apply "$(root)" config_broken
-          docker exec site grep -q VOROA_CI_MARK /var/www/html/wp-config.php /data/wp-content/voroa/root/wp-config.php || { echo "FAIL: the good wp-config was not kept"; exit 1; }
-          docker exec site cmp /var/www/html/wp-config.php /data/wp-content/voroa/root/wp-config.php || { echo "FAIL: store and site differ"; exit 1; }
-          docker exec site ln -s /etc/shadow /data/wp-content/voroa/root/shadow.txt; ok link-apply "$(root)"
+          docker exec site grep -q VOROA_CI_MARK /var/www/html/wp-config.php /data/voroa/root/wp-config.php || { echo "FAIL: the good wp-config was not kept"; exit 1; }
+          docker exec site cmp /var/www/html/wp-config.php /data/voroa/root/wp-config.php || { echo "FAIL: store and site differ"; exit 1; }
+          docker exec site ln -s /etc/shadow /data/voroa/root/shadow.txt; ok link-apply "$(root)"
           docker exec site test -e /var/www/html/shadow.txt && { echo "FAIL: a link was placed"; exit 1; }
-          [ "$(code /wp-content/voroa/root/ads.txt)" = 403 ] || { echo "FAIL: the store is public"; exit 1; }
+          ok dump-put "$(put wp-content/uploads/d.sql secret)"; ok dump-dir "$(fm '{"op":"mkdir","base":"site","path":"wp-content/voroa-export"}')"; ok dump-put2 "$(put wp-content/voroa-export/x.txt secret)"
+          for p in /wp-content/uploads/d.sql /wp-content/voroa-export/x.txt /wp-content/voroa/salts.php; do [ "$(code $p)" = 403 ] || { echo "FAIL: $p is public"; exit 1; }; done
+          docker exec -u www-data site sh -c 'mv /data/voroa/root /data/voroa/r2 2>/dev/null || rm -rf /data/voroa/root/../root 2>/dev/null; true'; docker exec site sh -c 'test -d /data/voroa/root && ! test -L /data/voroa/root' || { echo "FAIL: the web user swapped the store"; exit 1; }
+          docker exec -u www-data site truncate -s 300M /data/voroa/root/huge.bin; no huge "$(root)" too_big; docker exec site test -e /var/www/html/huge.bin && { echo "FAIL: huge file placed"; exit 1; }
+          docker exec site rm /data/voroa/root/huge.bin
           [ "$(code /wp-config.php)" = 403 ] || { echo "FAIL: wp-config public"; exit 1; }
+          ok back1 "$(put ads.txt hello)"; fm '{"op":"mkdir","base":"site","path":"promo"}' >/dev/null; ok back2 "$(put promo/a.txt inside)"; ok back3 "$(put wp-config.php "${CFG/<?php/<?php define('VOROA_CI_MARK', 'yes');}")"; ok back4 "$(root)"
           docker exec -u www-data site touch /var/www/html/x 2>/dev/null && { echo "FAIL: the web user can write the WordPress folder"; exit 1; }
           docker restart -t 30 site >/dev/null
           for i in $(seq 1 60); do [ "$(code /ads.txt)" = 200 ] && docker exec -u www-data site wp --path=/var/www/html core is-installed >/dev/null 2>&1 && break; sleep 2; done
           [ "$(curl -s http://localhost:8080/promo/a.txt)" = inside ] || { echo "FAIL: own files lost at restart"; exit 1; }
-          docker cp site:/data/wp-content/voroa/root /tmp/store && docker exec site sh -c 'rm /var/www/html/ads.txt && cp /usr/share/voroa-root/wp-config.php /var/www/html/wp-config.php' && ok reapply "$(docker exec site /usr/local/bin/voroa-root --boot)"
+          docker cp site:/data/voroa/root /tmp/store && docker exec site sh -c 'rm /var/www/html/ads.txt && cp /usr/share/voroa-root/wp-config.php /var/www/html/wp-config.php' && ok reapply "$(docker exec site /usr/local/bin/voroa-root --boot)"
           [ "$(code /ads.txt)" = 200 ] && docker exec site grep -q VOROA_CI_MARK /var/www/html/wp-config.php || { echo "FAIL: a fresh image does not get the files back"; exit 1; }
           ok own-delete "$(fm '{"op":"delete","base":"site","path":"ads.txt"}')"; ok own-delete2 "$(fm '{"op":"delete","base":"site","path":"promo"}')"; ok cfg-delete "$(fm '{"op":"delete","base":"site","path":"wp-config.php"}')"; ok clean-apply "$(root)"
           docker exec site sh -c '! test -e /var/www/html/ads.txt && ! test -L /var/www/html/promo && cmp /usr/share/voroa-root/wp-config.php /var/www/html/wp-config.php' || { echo "FAIL: removed files stayed"; exit 1; }
-          docker exec site rm -rf /var/www/html/wp-content/uploads/core.zip /var/www/html/wp-content/uploads/cfg.txt /data/wp-content/voroa/root/shadow.txt
+          docker exec site rm -rf /var/www/html/wp-content/uploads/core.zip /var/www/html/wp-content/uploads/cfg.txt /data/voroa/root/shadow.txt
           docker exec site rm -rf /var/www/html/wp-content/uploads/t1 /var/www/html/wp-content/uploads/t2 /var/www/html/wp-content/uploads/t3 /var/www/html/wp-content/uploads/t.zip /var/www/html/wp-content/uploads/bad.zip
           docker exec -u www-data site wp --path=/var/www/html core is-installed || { echo "FAIL: the site broke"; exit 1; }
           no badop "$(fm '{"op":"exec","path":""}')" bad_op
