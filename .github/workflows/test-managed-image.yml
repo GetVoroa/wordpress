@@ -344,6 +344,9 @@ jobs:
           [ "$(docker exec new sh -c 'ls /data/backup/preupdate-*.sql.gz | wc -l')" = 1 ] || { echo "FAIL: no copy"; exit 1; }
           docker exec new sh -c 'zcat /data/backup/preupdate-*.sql.gz' | grep -q 'before the update' || { echo "FAIL: the copy is empty"; exit 1; }
           docker restart -t 30 new >/dev/null; up new; [ "$(docker logs new 2>&1 | grep -c 'WordPress is now')" = 1 ] || { echo "FAIL: a restart updated again"; exit 1; }
+          # an older version than last time (a move back) keeps the copy from before the update
+          C1=$(docker exec new sh -c 'ls /data/backup/preupdate-*'); docker exec new sh -c 'echo 99.0 > /data/voroa/core-version'; docker restart -t 30 new >/dev/null; up new
+          [ "$(docker exec new sh -c 'ls /data/backup/preupdate-*')" = "$C1" ] || { echo "FAIL: going back replaced the copy"; exit 1; }
           # tables that cannot be updated: the copy comes back and the container stops instead of serving
           docker exec new sh -c 'echo 7.1.4 > /data/voroa/core-version; mariadb -uroot wordpress -e "UPDATE wp_options SET option_value=60000 WHERE option_name=\"db_version\""'
           docker stop -t 30 new >/dev/null; docker rm new >/dev/null

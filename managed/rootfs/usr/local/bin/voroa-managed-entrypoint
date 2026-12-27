@@ -48,7 +48,9 @@ mkdir -p /tmp/voroa-pma; chown www-data:www-data /tmp/voroa-pma; chmod 700 /tmp/
 # the platform then starts the version it had, on the data it had.
 CORE=$(php -r 'include "/var/www/html/wp-includes/version.php"; echo $wp_version;')
 SEEN="$D/voroa/core-version"
-if [ -z "$NEW_SITE" ] && [ "$(cat "$SEEN" 2>/dev/null || true)" != "$CORE" ]; then
+WAS=$(cat "$SEEN" 2>/dev/null || echo 0)
+# Only a NEWER version is an update. Going back must not replace the copy taken before the update.
+if [ -z "$NEW_SITE" ] && [ "$WAS" != "$CORE" ] && [ "$(printf '%s\n' "$WAS" "$CORE" | sort -V | tail -1)" = "$CORE" ]; then
   stop() { echo "[voroa-wp] $1 - not starting WordPress $CORE" >&2; mariadb-admin -uroot shutdown >/dev/null 2>&1 || true; wait "$DB" 2>/dev/null || true; exit 1; }
   if [ "$(mariadb -uroot -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='wordpress'")" -gt 0 ]; then
     /usr/local/bin/voroa-db-dump preupdate || stop "the database could not be copied before the update"
