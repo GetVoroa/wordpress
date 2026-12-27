@@ -3,8 +3,8 @@
 # Shares every WordPress/PHP/nginx layer with the standard image (same rootfs/), then adds MariaDB.
 FROM php:8.4-fpm-bookworm
 
-ARG WP_VERSION=7.1.4
-ARG WP_SHA1=b175879c4fb2d35300f9abe1153da9b543a35a2b
+ARG WP_VERSION=7.1.5
+ARG WP_SHA1=f79cd80a8f8152edd88ef9be859ae765f2ec6c36
 ARG WPCLI_VERSION=2.12.0
 
 RUN set -eux; \

@@ -14,7 +14,9 @@ MEM_MAX=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
 if [ "$MEM_MAX" = "max" ]; then MEM_MB=1024; else MEM_MB=$(( MEM_MAX / 1048576 )); fi
 printf '[mysqld]\ninnodb_buffer_pool_size = %sM\n' "$(( MEM_MB / 4 ))" > /run/voroa-mariadb-size.cnf
 
+NEW_SITE=
 if [ ! -d "$D/mysql/mysql" ]; then
+  NEW_SITE=1
   echo "[voroa-wp] creating the database"
   mariadb-install-db --user=mysql --datadir="$D/mysql" --skip-test-db >/dev/null
 fi
@@ -40,6 +42,25 @@ export DB_MAX_CONNECTIONS=40
 php -r 'echo bin2hex(random_bytes(32)), "\n";' > /etc/voroa-pma/secret
 chown root:www-data /etc/voroa-pma/secret; chmod 640 /etc/voroa-pma/secret
 mkdir -p /tmp/voroa-pma; chown www-data:www-data /tmp/voroa-pma; chmod 700 /tmp/voroa-pma
+
+# WordPress itself changed since this site last started: copy the database first, then let WordPress update its tables.
+# Nothing else is running yet, so the copy is exact. Any failure puts the copy back and exits before the site answers:
+# the platform then starts the version it had, on the data it had.
+CORE=$(php -r 'include "/var/www/html/wp-includes/version.php"; echo $wp_version;')
+SEEN="$D/voroa/core-version"
+if [ -z "$NEW_SITE" ] && [ "$(cat "$SEEN" 2>/dev/null || true)" != "$CORE" ]; then
+  stop() { echo "[voroa-wp] $1 - not starting WordPress $CORE" >&2; mariadb-admin -uroot shutdown >/dev/null 2>&1 || true; wait "$DB" 2>/dev/null || true; exit 1; }
+  if [ "$(mariadb -uroot -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='wordpress'")" -gt 0 ]; then
+    /usr/local/bin/voroa-db-dump preupdate || stop "the database could not be copied before the update"
+    if ! su -s /bin/sh www-data -c "timeout 300 wp --path=/var/www/html --skip-plugins --skip-themes core update-db"; then
+      { mariadb -uroot -e "DROP DATABASE wordpress; CREATE DATABASE wordpress CHARACTER SET utf8mb4" \
+        && gunzip -c "$(ls -1t "$D"/backup/preupdate-*.sql.gz | head -1)" | mariadb -uroot wordpress; } || stop "the database update failed and the copy could not be put back"
+      stop "the database update failed, the copy from before it is back"
+    fi
+    echo "[voroa-wp] WordPress is now $CORE"
+  fi
+fi
+echo "$CORE" > "$SEEN"
 
 /usr/local/bin/voroa-entrypoint &
 WEB=$!

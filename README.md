@@ -5,7 +5,7 @@ service next to a managed MySQL database.
 
 ## What is inside
 
-- **WordPress 7.1.4** on **PHP 8.4** (php-fpm) behind **nginx**, in one container listening on `$PORT`
+- **WordPress 7.1.5** on **PHP 8.4** (php-fpm) behind **nginx**, in one container listening on `$PORT`
   (default 3000).
 - **Page cache** in nginx for visitors who are not logged in. Logged-in users, the admin area, the login
   page, search and WooCommerce cart, checkout and account pages are never cached. The cache clears itself
