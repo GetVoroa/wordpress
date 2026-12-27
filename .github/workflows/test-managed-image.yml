@@ -99,7 +99,8 @@ jobs:
           no top-unzip-core "$(docker exec -u www-data site php -r '$z=new ZipArchive();$z->open("/data/wp-content/uploads/core.zip",9);$z->addFromString("wp-admin/x.php","x");$z->close();'; fm '{"op":"unzip","base":"site","path":"wp-content/uploads/core.zip","newPath":""}')" read_only
           ok core-copy "$(fm '{"op":"copy","base":"site","path":"wp-config.php","newPath":"wp-content/uploads/cfg.txt"}')"
           CFG=$(docker exec site cat /var/www/html/wp-config.php)
-          ok cfg-write "$(put wp-config.php "${CFG/<?php/<?php define('VOROA_CI_MARK', 'yes');}")"; ok cfg-apply "$(root)"
+          MARK="define('VOROA_CI_MARK', 'yes');"; GOOD="<?php $MARK${CFG#<?php}"
+          ok cfg-write "$(put wp-config.php "$GOOD")"; ok cfg-apply "$(root)"
           [ "$(docker exec -u www-data site wp --path=/var/www/html eval 'echo VOROA_CI_MARK;')" = yes ] || { echo "FAIL: edited wp-config not used"; exit 1; }
           ok cfg-bad-write "$(put wp-config.php '<?php define("DB_NAME","nope"); define("DB_USER","nope"); define("DB_PASSWORD","x"); define("DB_HOST","localhost"); $table_prefix="wp_"; if(!defined("ABSPATH")) define("ABSPATH", __DIR__."/"); require_once ABSPATH."wp-settings.php";')"
           no cfg-bad-apply "$(root)" config_broken
@@ -113,7 +114,7 @@ jobs:
           docker exec -u www-data site truncate -s 300M /data/voroa/root/huge.bin; no huge "$(root)" too_big; docker exec site test -e /var/www/html/huge.bin && { echo "FAIL: huge file placed"; exit 1; }
           docker exec site rm /data/voroa/root/huge.bin
           [ "$(code /wp-config.php)" = 403 ] || { echo "FAIL: wp-config public"; exit 1; }
-          ok back1 "$(put ads.txt hello)"; fm '{"op":"mkdir","base":"site","path":"promo"}' >/dev/null; ok back2 "$(put promo/a.txt inside)"; ok back3 "$(put wp-config.php "${CFG/<?php/<?php define('VOROA_CI_MARK', 'yes');}")"; ok back4 "$(root)"
+          ok back1 "$(put ads.txt hello)"; fm '{"op":"mkdir","base":"site","path":"promo"}' >/dev/null; ok back2 "$(put promo/a.txt inside)"; ok back3 "$(put wp-config.php "$GOOD")"; ok back4 "$(root)"
           docker exec -u www-data site touch /var/www/html/x 2>/dev/null && { echo "FAIL: the web user can write the WordPress folder"; exit 1; }
           docker restart -t 30 site >/dev/null
           for i in $(seq 1 60); do [ "$(code /ads.txt)" = 200 ] && docker exec -u www-data site wp --path=/var/www/html core is-installed >/dev/null 2>&1 && break; sleep 2; done
