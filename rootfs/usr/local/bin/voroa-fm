@@ -94,14 +94,14 @@ function walk(string $root, string $abs, callable $visit): void {
 }
 // room($bytes) - refuse work that is too big or would leave the site's database without space.
 function room(string $root, float $bytes): void {
-	if ($bytes > MAX_ARCHIVE) fail('too_big', 'That is over 1 GB. Use SFTP for it.');
+	if ($bytes > MAX_ARCHIVE) fail('too_big', 'That is over 1 GB. Do it over SSH.');
 	if (@disk_free_space($root) - $bytes < KEEP_FREE) fail('no_space', 'There is not enough free disk space for that.');
 }
 function measure(string $root, array $paths): void {
 	$bytes = 0.0; $n = 0;
 	foreach ($paths as $p) walk($root, $p, function (string $f) use (&$bytes, &$n) {
 		if (is_file($f)) $bytes += filesize($f);
-		if (++$n > MAX_ENTRIES) fail('too_big', 'That is too many files. Use SFTP for it.');
+		if (++$n > MAX_ENTRIES) fail('too_big', 'That is too many files. Do it over SSH.');
 	});
 	room($root, $bytes);
 }
@@ -144,7 +144,7 @@ switch ($req['op']) {
 		$size = filesize($f);
 		$asDownload = !empty($req['download']);
 		if (!$asDownload && $size > MAX_EDIT) fail('too_big', 'Files over 1 MB open as a download, not in the editor.');
-		if ($asDownload && $size > MAX_DOWNLOAD) fail('too_big', 'Files over 20 MB are downloaded over SFTP.');
+		if ($asDownload && $size > MAX_DOWNLOAD) fail('too_big', 'Files over 20 MB cannot be downloaded here. Contact support for a copy.');
 		$data = (string) file_get_contents($f);
 		if (!$asDownload && !mb_check_encoding($data, 'UTF-8')) fail('not_text', 'This file is not text. Download it instead.');
 		out(['ok' => true, 'size' => $size, 'contentB64' => base64_encode($data)]);
@@ -154,7 +154,7 @@ switch ($req['op']) {
 		if (is_dir($f)) fail('is_folder', 'A folder has that name.');
 		$data = base64_decode((string) ($req['contentB64'] ?? ''), true);
 		if ($data === false) fail('bad_request', 'The file content could not be read.');
-		if (strlen($data) > MAX_UPLOAD) fail('too_big', 'Files over 64 MB are uploaded over SFTP.');
+		if (strlen($data) > MAX_UPLOAD) fail('too_big', 'Files over 64 MB cannot be uploaded here. Open SSH on the site and fetch the file from a link with curl -O.');
 		if (dirname($f) === STORE && strlen($data) > MAX_TOP) fail('too_big', 'A file here can be up to 20 MB. Put bigger files in wp-content.');
 		lint($f, $data);
 		if (file_put_contents($f . '.voroa-tmp', $data) === false || !rename($f . '.voroa-tmp', $f)) {
@@ -245,7 +245,7 @@ switch ($req['op']) {
 		if (!is_dir($dest)) fail('not_a_folder', 'That is not a folder.');
 		$z = new ZipArchive();
 		if (!is_file($zip) || $z->open($zip) !== true) fail('bad_zip', 'That zip file could not be opened.');
-		if ($z->numFiles > MAX_ENTRIES) fail('too_big', 'That is too many files. Use SFTP for it.');
+		if ($z->numFiles > MAX_ENTRIES) fail('too_big', 'That is too many files. Do it over SSH.');
 		// Check EVERY name before writing one: no absolute path, no "..", nothing into wp-content/voroa, nothing through a link.
 		$bytes = 0.0; $names = [];
 		for ($i = 0; $i < $z->numFiles; $i++) {
