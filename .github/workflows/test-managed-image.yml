@@ -155,8 +155,9 @@ jobs:
           wpx() { printf '%s' "$1" | base64 -w0 | docker exec -i -u www-data site /usr/local/bin/voroa-wp; }
           no() { echo "$2" | grep -q "\"code\":\"$3\"" || { echo "FAIL (expected $3): $1 -> $2"; exit 1; }; }
           docker network create mail; docker network connect mail site
-          docker run -d --name mailpit --network mail -p 8025:8025 -e MP_SMTP_AUTH="me@shop.in:pa ss#1" -e MP_SMTP_AUTH_ALLOW_INSECURE=1 axllent/mailpit
+          docker run -d --name mailpit --network mail -p 8025:8025 -e MP_SMTP_AUTH="me@shop.in:pass#1" -e MP_SMTP_AUTH_ALLOW_INSECURE=1 axllent/mailpit
           for i in $(seq 1 30); do curl -sf http://localhost:8025/api/v1/messages >/dev/null && break; sleep 1; done
+          curl -sf http://localhost:8025/api/v1/messages >/dev/null || { echo "FAIL: the test mail server did not start"; docker logs mailpit; exit 1; }
           S='"host":"mailpit","port":"1025","user":"me@shop.in","mailFrom":"hello@shop.in","secure":"none"'
           r=$(wpx '{"op":"mail"}'); echo "$r" | jq -e '.ok and .host=="" and .hasPassword==false' >/dev/null || { echo "FAIL mail: $r"; exit 1; }
           no unset "$(wpx '{"op":"mail_test","to":"a@b.in"}')" mail_not_set
@@ -164,7 +165,7 @@ jobs:
           no newline "$(wpx '{"op":"mail_test","to":"a@b.in","host":"mailpit\nX"}')" bad_request
           no login "$(wpx "{\"op\":\"mail_test\",\"to\":\"a@b.in\",$S,\"mailPassword\":\"wrong\"}")" mail_login
           no dead "$(wpx '{"op":"mail_test","to":"a@b.in","host":"mailpit","port":"1026","user":"","mailPassword":"","mailFrom":"hello@shop.in","secure":"none"}')" mail_connect
-          r=$(wpx "{\"op\":\"mail_test\",\"to\":\"a@b.in\",$S,\"mailPassword\":\"pa ss#1\"}"); echo "$r" | grep -q '"sent":true' || { echo "FAIL send: $r"; exit 1; }
+          r=$(wpx "{\"op\":\"mail_test\",\"to\":\"a@b.in\",$S,\"mailPassword\":\"pass#1\"}"); echo "$r" | grep -q '"sent":true' || { echo "FAIL send: $r"; exit 1; }
           curl -s http://localhost:8025/api/v1/messages | jq -e '.messages|length==1 and .[0].From.Address=="hello@shop.in" and .[0].To[0].Address=="a@b.in"' >/dev/null || { echo "FAIL: not delivered"; curl -s http://localhost:8025/api/v1/messages; exit 1; }
           docker network disconnect mail site; echo "mail ok"
       - name: Database browser (phpMyAdmin) - the door

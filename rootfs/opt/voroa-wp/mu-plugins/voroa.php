@@ -52,6 +52,12 @@ add_action('phpmailer_init', function ($mailer) {
 	}
 });
 
+// WordPress checks its default sender (wordpress@<this host>) before the hook above runs, and gives up when it is not
+// a real address: hand it the customer's one first.
+add_filter('wp_mail_from', function ($from) {
+	return getenv('SMTP_HOST') && getenv('SMTP_FROM') ? getenv('SMTP_FROM') : $from;
+});
+
 // ---- Page cache (nginx) purge when content changes -------------------------------------------
 function voroa_purge_page_cache() {
 	$dir = '/var/cache/nginx/wp';
