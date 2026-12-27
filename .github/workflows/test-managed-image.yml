@@ -328,12 +328,25 @@ jobs:
           no saltszip "$(wpx '{"op":"migrate","sqlPath":"voroa-export/database.sql","zipPath":"voroa-import/salts.zip"}')" bad_zip
           no prefix "$(wpx '{"op":"migrate","sqlPath":"voroa-import/prefix.sql"}')" prefix
           echo "migrate ok"
+      - name: Logs on failure
+        if: failure()
+        run: docker logs site 2>&1 | tail -80
+
+  # Its own job, side by side with the one above: a site on the published previous image moves to this one. Port 80, as
+  # on the platform - with a port in the address WordPress answers a redirect.
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -f managed/Dockerfile -t wpm-test .
       - name: Update a site from the previous WordPress version
         run: |
           set -u
-          OLD=ghcr.io/getvoroa/wordpress:wpm-7.1.4-php8.4-mariadb10.11-r9; docker rm -f site >/dev/null; docker volume create up >/dev/null
-          start() { docker run -d --name "$1" -v up:/data -e WP_ADMIN_USER=admin -e WP_ADMIN_EMAIL=admin@example.com -e WP_ADMIN_PASSWORD=start-password-123 -e WP_HOME=http://localhost:8080 --memory 1g -p 8080:3000 "$2" >/dev/null; }
-          up() { for i in $(seq 1 60); do docker exec -u www-data "$1" wp --path=/var/www/html core is-installed >/dev/null 2>&1 && [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/)" = 200 ] && return 0; sleep 2; done; docker logs "$1" 2>&1 | tail -30; return 1; }
+          OLD=ghcr.io/getvoroa/wordpress:wpm-7.1.4-php8.4-mariadb10.11-r9; docker volume create up >/dev/null
+          start() { docker run -d --name "$1" -v up:/data -e WP_ADMIN_USER=admin -e WP_ADMIN_EMAIL=admin@example.com -e WP_ADMIN_PASSWORD=start-password-123 -e WP_HOME=http://localhost --memory 1g -p 80:3000 "$2" >/dev/null; }
+          up() { for i in $(seq 1 60); do docker exec -u www-data "$1" wp --path=/var/www/html core is-installed >/dev/null 2>&1 && [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost/)" = 200 ] && return 0; sleep 2; done; curl -sI http://localhost/ | head -5; docker logs "$1" 2>&1 | tail -30; return 1; }
           w() { docker exec -u www-data "$1" wp --path=/var/www/html "${@:2}"; }
           start old $OLD; up old; w old post create --post_title='before the update' --post_status=publish; w old option update db_version 60000
           docker stop -t 30 old >/dev/null; docker rm old >/dev/null
@@ -358,6 +371,3 @@ jobs:
           docker rm bad >/dev/null; start old $OLD; up old
           w old post list --field=post_title | grep -q 'before the update' || { echo "FAIL: the old version lost the post"; exit 1; }
           echo "update ok"
-      - name: Logs on failure
-        if: failure()
-        run: docker logs site 2>&1 | tail -80
