@@ -36,6 +36,7 @@ add_action('phpmailer_init', function ($mailer) {
 	}
 	$mailer->isSMTP();
 	$mailer->Host = $host;
+	$mailer->Timeout = 15; // PHPMailer waits 5 minutes by default: a dead mail server would hold a PHP worker that long
 	$mailer->Port = (int) (getenv('SMTP_PORT') ?: 587);
 	$user = getenv('SMTP_USER');
 	if ($user) {
