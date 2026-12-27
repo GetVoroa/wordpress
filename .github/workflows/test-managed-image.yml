@@ -363,10 +363,20 @@ jobs:
           # tables that cannot be updated: the copy comes back and the container stops instead of serving
           docker exec new sh -c 'echo 7.1.4 > /data/voroa/core-version; mariadb -uroot wordpress -e "UPDATE wp_options SET option_value=60000 WHERE option_name=\"db_version\""'
           docker stop -t 30 new >/dev/null; docker rm new >/dev/null
-          printf '#!/bin/sh\ncase "$*" in *update-db*) mariadb -uroot wordpress -e "DELETE FROM wp_posts" 2>/dev/null; exit 1;; esac\nexit 0\n' > /tmp/badwp; chmod 755 /tmp/badwp
+          cat > /tmp/badwp <<'WP'
+          #!/bin/sh
+          # stands in for wp: "update-db" really damages the site's tables, then fails
+          case "$*" in *update-db*)
+            PW=$(php -r 'include "/data/voroa/db.php"; echo VOROA_DB_PASSWORD;')
+            mariadb -uwordpress -p"$PW" wordpress -e "DELETE FROM wp_posts" && echo "posts deleted by the test"
+            exit 1;; esac
+          exit 0
+          WP
+          chmod 755 /tmp/badwp
           docker run -d --name bad -v up:/data -v /tmp/badwp:/usr/local/bin/wp:ro --memory 1g wpm-test >/dev/null
           for i in $(seq 1 60); do [ "$(docker inspect -f '{{.State.Running}}' bad)" = false ] && break; sleep 1; done
           docker inspect -f '{{.State.ExitCode}}' bad | grep -qx 1 || { echo "FAIL: a failed update kept running"; docker logs bad; exit 1; }
+          docker logs bad 2>&1 | grep -q 'posts deleted by the test' || { echo "FAIL: the test did not damage the tables"; docker logs bad; exit 1; }
           docker logs bad 2>&1 | grep -q 'the copy from before it is back' || { echo "FAIL: copy not put back"; docker logs bad; exit 1; }
           docker rm bad >/dev/null; start old $OLD; up old
           w old post list --field=post_title | grep -q 'before the update' || { echo "FAIL: the old version lost the post"; exit 1; }
