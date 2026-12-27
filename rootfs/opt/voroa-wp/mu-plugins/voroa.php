@@ -36,6 +36,7 @@ add_action('phpmailer_init', function ($mailer) {
 	}
 	$mailer->isSMTP();
 	$mailer->Host = $host;
+	$mailer->Timeout = 15; // PHPMailer waits 5 minutes by default: a dead mail server would hold a PHP worker that long
 	$mailer->Port = (int) (getenv('SMTP_PORT') ?: 587);
 	$user = getenv('SMTP_USER');
 	if ($user) {
@@ -49,6 +50,12 @@ add_action('phpmailer_init', function ($mailer) {
 	if ($from) {
 		$mailer->setFrom($from, get_bloginfo('name'), false);
 	}
+});
+
+// WordPress checks its default sender (wordpress@<this host>) before the hook above runs, and gives up when it is not
+// a real address: hand it the customer's one first.
+add_filter('wp_mail_from', function ($from) {
+	return getenv('SMTP_HOST') && getenv('SMTP_FROM') ? getenv('SMTP_FROM') : $from;
 });
 
 // ---- Page cache (nginx) purge when content changes -------------------------------------------

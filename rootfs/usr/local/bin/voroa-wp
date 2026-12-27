@@ -25,9 +25,10 @@ function url($v): string {
 }
 
 // run wp-cli with a fixed argv; stdin optional (a password goes there, never on argv).
-function wp(array $args, ?string $stdin = null): array {
+// env = extra variables for this one run (mail_test: settings not saved yet) - never on argv.
+function wp(array $args, ?string $stdin = null, array $env = []): array {
 	$argv = array_merge(['/usr/local/bin/wp', '--path=' . WP, '--no-color'], $args);
-	$p = proc_open($argv, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+	$p = proc_open($argv, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $env ? array_merge(getenv(), $env) : null);
 	if (!is_resource($p)) fail('run_failed', 'The action could not start.');
 	if ($stdin !== null) fwrite($pipes[0], $stdin);
 	fclose($pipes[0]);
@@ -200,6 +201,37 @@ switch ($op) {
 	case 'php':
 		out(['ok' => true, 'memoryLimit' => ini_get('memory_limit'), 'uploadMax' => ini_get('upload_max_filesize'),
 			'maxExecutionTime' => (int) ini_get('max_execution_time'), 'maxInputVars' => (int) ini_get('max_input_vars'), 'php' => PHP_VERSION]);
+	// Outgoing email (r9): what the RUNNING site uses. The password is never answered, only whether one is set.
+	case 'mail':
+		out(['ok' => true, 'host' => (string) getenv('SMTP_HOST'), 'port' => (int) getenv('SMTP_PORT'), 'user' => (string) getenv('SMTP_USER'),
+			'from' => (string) getenv('SMTP_FROM'), 'hasPassword' => (string) getenv('SMTP_PASSWORD') !== '']);
+	// Send one test email: with the settings in the request (before they are saved), else with the site's own.
+	case 'mail_test': {
+		$to = $req['to'] ?? '';
+		if (!is_string($to) || !filter_var($to, FILTER_VALIDATE_EMAIL)) fail('bad_request', 'Enter the email address to send the test to.');
+		$env = ['VOROA_MAIL_TO' => $to];
+		if (isset($req['host'])) {
+			foreach (['host' => 'SMTP_HOST', 'port' => 'SMTP_PORT', 'user' => 'SMTP_USER', 'mailPassword' => 'SMTP_PASSWORD', 'mailFrom' => 'SMTP_FROM', 'secure' => 'SMTP_SECURE'] as $k => $key) {
+				$v = $req[$k] ?? '';
+				if (!is_string($v) || strlen($v) > 500 || preg_match('/[\r\n\0]/', $v)) fail('bad_request', 'The email settings are not valid.');
+				$env[$key] = $v;
+			}
+		} elseif (!getenv('SMTP_HOST')) fail('mail_not_set', 'Email is not set up on this site yet.');
+		$code = <<<'PHP'
+$why = '';
+add_action('wp_mail_failed', function ($e) use (&$why) { $why = $e->get_error_message(); });
+$sent = wp_mail(getenv('VOROA_MAIL_TO'), 'Test email from ' . wp_specialchars_decode(get_bloginfo('name'), ENT_QUOTES), "This is a test email from your WordPress site.\n\nIt arrived, so password resets, contact forms and order emails can be sent.");
+echo "\nVOROA_MAIL ", json_encode(array('sent' => (bool) $sent, 'why' => $why), JSON_INVALID_UTF8_SUBSTITUTE), "\n";
+PHP;
+		$r = wp(['eval', $code, '--skip-plugins', '--skip-themes'], null, $env);
+		$a = preg_match('/^VOROA_MAIL (\{.*\})$/m', $r['out'], $m) ? json_decode($m[1], true) : null;
+		if (!is_array($a)) fail('wp_failed', 'The test email could not be sent.');
+		if ($a['sent']) out(['ok' => true, 'sent' => true]);
+		$why = trim((string) preg_replace('/\s+/', ' ', strip_tags((string) $a['why'])));
+		if (stripos($why, 'authenticate') !== false) fail('mail_login', 'The mail server refused the username or password. Gmail, Zoho and others need an app password, not your normal one.');
+		if (preg_match('/connect|timed out|getaddrinfo/i', $why)) fail('mail_connect', 'The mail server did not answer. Check the server name and port.');
+		fail('mail_refused', 'The mail server refused the email: ' . mb_substr($why, 0, 300));
+	}
 	case 'site_url':
 		out(['ok' => true, 'home' => trim(must(wp(['option', 'get', 'home', '--skip-plugins', '--skip-themes']), 'The site address could not be read.'))]);
 	default:
